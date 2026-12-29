@@ -13,7 +13,8 @@ use std::ptr::{null, null_mut};
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::System::JobObjects::*;
 use windows_sys::Win32::System::LibraryLoader::*;
-use windows_sys::Win32::UI::WindowsAndMessaging::LoadStringW;
+use windows_sys::Win32::System::Threading::INFINITE;
+use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 /// Never chosen: this saver, the name its prototype had, and Windows' blank one.
 const NEVER: [&str; 3] = ["RandomScreenSaver.scr", "Random.scr", "scrnsave.scr"];
@@ -117,6 +118,28 @@ impl Drop for Job {
     }
 }
 
+/// Waits for the chosen saver to end, reading this program's messages all the while. Until it
+/// waits for one, Windows takes it to be still starting: the pointer shows as busy, and Screen
+/// Saver Settings, which starts the preview, hangs.
+fn wait(child: &mut Child) -> std::io::Result<()> {
+    let process: HANDLE = child.as_raw_handle();
+    let mut message = MSG::default();
+    loop {
+        // SAFETY: `message` is a local, filled before it is used, and `process` stays open for as
+        // long as `child` is borrowed.
+        let woken = unsafe {
+            while PeekMessageW(&mut message, null_mut(), 0, 0, PM_REMOVE) != 0 {
+                DispatchMessageW(&message);
+            }
+            MsgWaitForMultipleObjects(1, &process, FALSE, INFINITE, QS_ALLINPUT)
+        };
+        // Anything but a message: the saver has ended, or the wait failed and the one below will do.
+        if woken != WAIT_OBJECT_0 + 1 {
+            return child.wait().map(drop);
+        }
+    }
+}
+
 /// Starts one of the chosen savers with `args`, and waits for it, so that Windows sees a screen
 /// saver running for as long as one is. Does nothing when there is none to choose.
 pub fn run(options: &Options, args: &[String]) -> Result<(), String> {
@@ -132,7 +155,7 @@ pub fn run(options: &Options, args: &[String]) -> Result<(), String> {
         match Command::new(&path).args(args).spawn() {
             Ok(mut child) => {
                 let _job = Job::holding(&child);
-                return child.wait().map(drop).map_err(|e| e.to_string());
+                return wait(&mut child).map_err(|e| e.to_string());
             }
             // One that will not start is passed over for another.
             Err(error) => failure = Err(format!("{}: {error}", path.display())),
