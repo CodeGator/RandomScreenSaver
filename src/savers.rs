@@ -3,7 +3,7 @@
 //! This program does not claim the `CodeGator_ScreenSaverRunning` mutex that CodeGator's other
 //! savers share, so that the one it starts is free to.
 
-use crate::options::Options;
+use crate::options::{self, Options};
 use crate::win::wide;
 use std::hash::{BuildHasher, RandomState};
 use std::os::windows::io::AsRawHandle;
@@ -140,9 +140,29 @@ fn wait(child: &mut Child) -> std::io::Result<()> {
     }
 }
 
-/// Starts one of the chosen savers with `args`, and waits for it, so that Windows sees a screen
+/// Where in `choices` the wanted saver is, or else a place picked by `random`.
+fn choose(choices: &[PathBuf], wanted: Option<&str>, random: u64) -> usize {
+    wanted
+        .and_then(|wanted| {
+            choices
+                .iter()
+                .position(|path| file_name(path).eq_ignore_ascii_case(wanted))
+        })
+        .unwrap_or(random as usize % choices.len())
+}
+
+/// Starts one of the chosen savers, full screen or in the `preview` window, and waits for it, so that Windows sees a screen
 /// saver running for as long as one is. Does nothing when there is none to choose.
-pub fn run(options: &Options, args: &[String]) -> Result<(), String> {
+pub fn run(options: &Options, preview: Option<isize>) -> Result<(), String> {
+    let args = match preview {
+        Some(window) => vec!["/p".to_string(), window.to_string()],
+        None => vec!["/s".to_string()],
+    };
+    // A full screen run is the one the preview box last showed, if it has not been run since.
+    let mut wanted = match preview {
+        Some(_) => None,
+        None => options::take_next(),
+    };
     let mut choices: Vec<PathBuf> = installed()
         .into_iter()
         .filter(|path| options.includes(&file_name(path)))
@@ -150,11 +170,15 @@ pub fn run(options: &Options, args: &[String]) -> Result<(), String> {
     let mut failure = Ok(());
     while !choices.is_empty() {
         // The standard library's hasher is keyed at random, which is random enough for this.
-        let at = RandomState::new().hash_one(0) as usize % choices.len();
+        let random = RandomState::new().hash_one(0);
+        let at = choose(&choices, wanted.take().as_deref(), random);
         let path = choices.swap_remove(at);
-        match Command::new(&path).args(args).spawn() {
+        match Command::new(&path).args(&args).spawn() {
             Ok(mut child) => {
                 let _job = Job::holding(&child);
+                if preview.is_some() {
+                    options::remember_next(&file_name(&path));
+                }
                 return wait(&mut child).map_err(|e| e.to_string());
             }
             // One that will not start is passed over for another.
@@ -167,6 +191,14 @@ pub fn run(options: &Options, args: &[String]) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chooses_the_wanted_saver_when_it_may() {
+        let choices = [PathBuf::from("A.scr"), PathBuf::from("B.scr")];
+        assert_eq!(choose(&choices, Some("b.SCR"), 0), 1);
+        assert_eq!(choose(&choices, Some("Gone.scr"), 3), 1);
+        assert_eq!(choose(&choices, None, 2), 0);
+    }
 
     #[test]
     fn finds_each_saver_once_and_never_itself() {

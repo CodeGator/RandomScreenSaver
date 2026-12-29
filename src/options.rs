@@ -7,6 +7,8 @@ use windows_sys::Win32::System::Registry::*;
 
 pub const KEY: &str = r"SOFTWARE\CodeGator\RandomScreenSaver";
 const VALUE: &str = "AppOptions";
+/// The saver last shown in the little preview box, for the next full screen run.
+const NEXT: &str = "NextSaver";
 /// Far more than any settings need, in bytes.
 const LARGEST: usize = 1 << 20;
 
@@ -35,84 +37,109 @@ impl Options {
 
     /// What is saved under a registry key of the user's, if anything.
     pub fn stored(key: &str) -> Option<Self> {
-        let (key, value) = (wide(key), wide(VALUE));
-        // Ask how large the value is first, so that none is cut off.
-        let mut bytes = 0u32;
-        // SAFETY: The strings are NUL terminated. No buffer is given, so only the size is written,
-        // to `bytes`.
-        let status = unsafe {
-            RegGetValueW(
-                HKEY_CURRENT_USER,
-                key.as_ptr(),
-                value.as_ptr(),
-                RRF_RT_REG_SZ,
-                null_mut(),
-                null_mut(),
-                &mut bytes,
-            )
-        };
-        if status != 0 || bytes as usize > LARGEST {
-            return None;
-        }
-        let mut buffer = vec![0u16; bytes as usize / 2 + 1];
-        bytes = (buffer.len() * 2) as u32;
-        // SAFETY: The strings are NUL terminated, and `bytes` is the size of `buffer`, so the value
-        // cannot overrun it.
-        let status = unsafe {
-            RegGetValueW(
-                HKEY_CURRENT_USER,
-                key.as_ptr(),
-                value.as_ptr(),
-                RRF_RT_REG_SZ,
-                null_mut(),
-                buffer.as_mut_ptr().cast(),
-                &mut bytes,
-            )
-        };
-        if status != 0 {
-            return None;
-        }
-        let text = String::from_utf16_lossy(&buffer[..(bytes as usize / 2).min(buffer.len())]);
-        Some(Self::from_json(text.trim_end_matches('\0')))
+        read(key, VALUE).map(|text| Self::from_json(&text))
     }
 
     pub fn save(&self) -> std::io::Result<()> {
-        let json = wide(&serde_json::to_string(self)?);
-        let (key, value) = (wide(KEY), wide(VALUE));
-        let mut handle: HKEY = null_mut();
-        // SAFETY: The string is NUL terminated, and `handle` is a local for the call to fill.
-        let mut status = unsafe {
-            RegCreateKeyExW(
-                HKEY_CURRENT_USER,
-                key.as_ptr(),
+        write(KEY, VALUE, &serde_json::to_string(self)?)
+    }
+}
+
+/// Keeps the file name of the saver the preview box shows, so that the next full screen run can
+/// be the same one, as when the Preview button beside the box is pressed.
+pub fn remember_next(file: &str) {
+    // Nothing is lost but the match, and there is nowhere in a preview to say so.
+    let _ = write(KEY, NEXT, file);
+}
+
+/// The file name remembered for this run, if any. It is forgotten, so that later runs are random.
+pub fn take_next() -> Option<String> {
+    let file = read(KEY, NEXT)?;
+    let (key, value) = (wide(KEY), wide(NEXT));
+    // SAFETY: The strings are NUL terminated and outlive the call.
+    unsafe { RegDeleteKeyValueW(HKEY_CURRENT_USER, key.as_ptr(), value.as_ptr()) };
+    Some(file)
+}
+
+/// A string under a registry key of the user's, if there is one.
+fn read(key: &str, value: &str) -> Option<String> {
+    let (key, value) = (wide(key), wide(value));
+    // Ask how large the value is first, so that none is cut off.
+    let mut bytes = 0u32;
+    // SAFETY: The strings are NUL terminated. No buffer is given, so only the size is written,
+    // to `bytes`.
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            key.as_ptr(),
+            value.as_ptr(),
+            RRF_RT_REG_SZ,
+            null_mut(),
+            null_mut(),
+            &mut bytes,
+        )
+    };
+    if status != 0 || bytes as usize > LARGEST {
+        return None;
+    }
+    let mut buffer = vec![0u16; bytes as usize / 2 + 1];
+    bytes = (buffer.len() * 2) as u32;
+    // SAFETY: The strings are NUL terminated, and `bytes` is the size of `buffer`, so the value
+    // cannot overrun it.
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            key.as_ptr(),
+            value.as_ptr(),
+            RRF_RT_REG_SZ,
+            null_mut(),
+            buffer.as_mut_ptr().cast(),
+            &mut bytes,
+        )
+    };
+    if status != 0 {
+        return None;
+    }
+    let text = String::from_utf16_lossy(&buffer[..(bytes as usize / 2).min(buffer.len())]);
+    Some(text.trim_end_matches('\0').to_string())
+}
+
+fn write(key: &str, value: &str, text: &str) -> std::io::Result<()> {
+    let text = wide(text);
+    let (key, value) = (wide(key), wide(value));
+    let mut handle: HKEY = null_mut();
+    // SAFETY: The string is NUL terminated, and `handle` is a local for the call to fill.
+    let mut status = unsafe {
+        RegCreateKeyExW(
+            HKEY_CURRENT_USER,
+            key.as_ptr(),
+            0,
+            null(),
+            0,
+            KEY_WRITE,
+            null(),
+            &mut handle,
+            null_mut(),
+        )
+    };
+    if status == 0 {
+        // SAFETY: `handle` was just opened, and the size is that of `json` in bytes.
+        status = unsafe {
+            RegSetValueExW(
+                handle,
+                value.as_ptr(),
                 0,
-                null(),
-                0,
-                KEY_WRITE,
-                null(),
-                &mut handle,
-                null_mut(),
+                REG_SZ,
+                text.as_ptr().cast(),
+                size_of_val(text.as_slice()) as u32,
             )
         };
-        if status == 0 {
-            // SAFETY: `handle` was just opened, and the size is that of `json` in bytes.
-            status = unsafe {
-                RegSetValueExW(
-                    handle,
-                    value.as_ptr(),
-                    0,
-                    REG_SZ,
-                    json.as_ptr().cast(),
-                    size_of_val(json.as_slice()) as u32,
-                )
-            };
-            // SAFETY: `handle` is open, and is not used again.
-            unsafe { RegCloseKey(handle) };
-        }
-        match status {
-            0 => Ok(()),
-            code => Err(std::io::Error::from_raw_os_error(code as i32)),
-        }
+        // SAFETY: `handle` is open, and is not used again.
+        unsafe { RegCloseKey(handle) };
+    }
+    match status {
+        0 => Ok(()),
+        code => Err(std::io::Error::from_raw_os_error(code as i32)),
     }
 }
 

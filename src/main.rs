@@ -34,10 +34,8 @@ fn main() {
             settings::show(&Options::load());
             Ok(())
         }
-        Mode::Run => savers::run(&Options::load(), &["/s".to_string()]),
-        Mode::Preview(parent) => {
-            savers::run(&Options::load(), &["/p".to_string(), parent.to_string()])
-        }
+        Mode::Run => savers::run(&Options::load(), None),
+        Mode::Preview(parent) => savers::run(&Options::load(), Some(parent)),
     };
     if let Err(message) = result {
         win::error_box(&format!("Failed to show a screen saver!\nError: {message}"));
